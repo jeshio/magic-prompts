@@ -1,6 +1,6 @@
 {
   "name": "make-safe",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Аудит и защита приложений, защита Linux VPS и восстановление после инцидентов.",
   "author": {
     "name": "jeshio"
