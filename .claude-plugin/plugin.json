@@ -1,7 +1,7 @@
 {
-  "name": "magic-prompts",
-  "version": "0.1.0",
-  "description": "Локальный аудит безопасности приложений и проверка исправлений.",
+  "name": "make-safe",
+  "version": "0.2.0",
+  "description": "Аудит и защита приложений, защита Linux VPS и восстановление после инцидентов.",
   "author": {
     "name": "jeshio"
   }

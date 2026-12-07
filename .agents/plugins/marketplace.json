@@ -1,11 +1,11 @@
 {
-  "name": "jeshio-magic-prompts",
+  "name": "jeshio-make-safe",
   "interface": {
-    "displayName": "Magic Prompts"
+    "displayName": "Make Safe"
   },
   "plugins": [
     {
-      "name": "magic-prompts",
+      "name": "make-safe",
       "source": {
         "source": "local",
         "path": "./"
