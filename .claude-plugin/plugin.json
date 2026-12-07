@@ -1,0 +1,8 @@
+{
+  "name": "magic-prompts",
+  "version": "0.1.0",
+  "description": "Локальный аудит безопасности приложений и проверка исправлений.",
+  "author": {
+    "name": "jeshio"
+  }
+}

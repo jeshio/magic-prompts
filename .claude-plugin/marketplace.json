@@ -1,0 +1,14 @@
+{
+  "name": "jeshio-magic-prompts",
+  "description": "Навыки для локального аудита приложений.",
+  "owner": {
+    "name": "jeshio"
+  },
+  "plugins": [
+    {
+      "name": "magic-prompts",
+      "source": "./",
+      "description": "Локальный аудит безопасности приложений и проверка исправлений."
+    }
+  ]
+}
