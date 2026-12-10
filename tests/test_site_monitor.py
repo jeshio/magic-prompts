@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ SPEC = importlib.util.spec_from_file_location("site_monitor", SCRIPT)
 monitor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(monitor)
 URL = "https://site.example.com/"
+LIVE_MONITOR = {"id": 42, "url": URL, "check_type": "http", "is_active": True, "notify_email": True, "last_status": "up"}
 
 
 class SiteMonitorTest(unittest.TestCase):
@@ -20,18 +22,20 @@ class SiteMonitorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary) / "state"
 
-            def handled(command, url):
+            def status(command, url):
                 result = subprocess.run(
                     [sys.executable, str(SCRIPT), "--data-dir", str(data_dir), command, "--url", url],
                     capture_output=True, check=True, text=True,
                 )
-                return json.loads(result.stdout)["handled"]
+                return json.loads(result.stdout)
 
-            self.assertFalse(handled("status", URL))
+            self.assertFalse(status("status", URL)["handled"])
             self.assertFalse(data_dir.exists())
-            self.assertTrue(handled("remember", URL))
-            self.assertTrue(handled("status", "https://SITE.example.com:443"))
-            self.assertFalse(handled("status", f"{URL}another-project/"))
+            self.assertTrue(status("remember", URL)["handled"])
+            self.assertEqual(status("status", "https://SITE.example.com:443"), {
+                "handled": True, "email_test": {"phase": "not_tested"},
+            })
+            self.assertFalse(status("status", f"{URL}another-project/")["handled"])
 
     def test_local_and_credential_urls_are_rejected(self):
         for url in (
@@ -42,20 +46,33 @@ class SiteMonitorTest(unittest.TestCase):
                 monitor.public_url(url)
 
     def test_enabling_uses_the_free_interval_and_reuses_an_existing_check(self):
-        existing = {"id": 42, "url": URL, "is_active": True, "notify_email": True}
         with patch.object(monitor, "enterno_request", side_effect=[
-            {"data": []}, {"data": existing}, {"data": [existing]},
+            {"data": []}, {"data": {"id": 42}}, {"data": {"monitor": LIVE_MONITOR}},
+            {"data": [LIVE_MONITOR]}, {"data": LIVE_MONITOR},
         ]) as request:
             self.assertTrue(monitor.http_monitor(URL, "test-key")["created"])
             self.assertEqual(monitor.http_monitor(URL, "test-key"), {
-                "id": 42, "created": False, "active": True, "email_enabled": True,
+                "id": 42, "created": False, "active": True, "status": "up", "email_enabled": True,
             })
 
-        self.assertEqual([call.args[1] for call in request.call_args_list], ["GET", "POST", "GET"])
+        self.assertEqual([call.args[1] for call in request.call_args_list], ["GET", "POST", "GET", "GET", "GET"])
         self.assertEqual(request.call_args_list[1].args[3], {
             "url": URL, "check_type": "http", "interval_minutes": 5, "expected_code": 200, "notify_email": True,
         })
         self.assertIn(monitor.site_key(URL), request.call_args_list[1].args[4])
+
+    def test_enabling_email_on_an_existing_check_requires_the_option(self):
+        existing = dict(LIVE_MONITOR, notify_email=False)
+        with patch.object(monitor, "enterno_request", side_effect=[
+            {"data": [existing]}, {"data": existing},
+            {"data": [existing]}, {"data": existing}, {"data": LIVE_MONITOR}, {"data": LIVE_MONITOR},
+        ]) as request:
+            self.assertFalse(monitor.http_monitor(URL, "test-key")["email_enabled"])
+            self.assertTrue(monitor.http_monitor(URL, "test-key", enable_existing_email=True)["email_enabled"])
+
+        self.assertEqual(request.call_args_list[-2].args[1:], (
+            "PUT", monitor.monitor_path(42), {"notify_email": True},
+        ))
 
     def test_free_quota_and_incomplete_list_both_prevent_writes(self):
         full_list = [{"id": index, "url": f"https://site{index}.example.com/"} for index in range(10)]
@@ -71,3 +88,105 @@ class SiteMonitorTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("--free-plan-verified", result.stderr)
+
+
+class AlertTest(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(temporary) / "email-tests" / "state.json"
+        self.monitors = {42: dict(LIVE_MONITOR)}
+        self.time = 0
+        self.keep_up = False
+        self.drop_probe_query = False
+        self.fail_delete = False
+        self.request = self.enterContext(patch.object(monitor, "enterno_request", side_effect=self.enterno))
+        self.enterContext(patch.object(monitor, "monotonic", side_effect=lambda: self.time))
+        self.enterContext(patch.object(monitor, "sleep", side_effect=self.advance))
+
+    def advance(self, seconds):
+        self.time += seconds
+
+    def enterno(self, key, method, path, payload=None, idempotency_key=None):
+        self.assertEqual(key, "test-key")
+        if method == "POST":
+            self.assertNotIn(43, self.monitors)
+            self.assertIn(f"{URL}?make_safe_alert_test=", payload["url"])
+            self.assertEqual(payload["interval_minutes"], 5)
+            self.assertTrue(payload["notify_email"])
+            self.assertFalse(payload["notify_telegram"])
+            self.assertFalse(payload["show_on_status_page"])
+            self.monitors[43] = dict(payload, id=43, is_active=True)
+            if self.drop_probe_query:
+                self.monitors[43]["url"] = URL
+            return {"data": {"id": 43}}
+        if path.endswith("?per_page=100"):
+            return {"data": list(self.monitors.values())}
+        monitor_id = int(path.split("?id=")[1])
+        current = self.monitors[monitor_id]
+        if method == "GET":
+            if monitor_id == 43:
+                current["last_status"] = "up" if current["expected_code"] == 200 or self.keep_up else "down"
+            return {"data": dict(current)}
+        self.assertEqual(monitor_id, 43)
+        if method == "PUT":
+            current.update(payload)
+            return {"data": current}
+        self.assertEqual(method, "DELETE")
+        self.assertFalse(current["is_active"])
+        if self.fail_delete:
+            raise monitor.SetupError("Temporary provider failure")
+        del self.monitors[43]
+        return {"data": None}
+
+    def command(self, command, **options):
+        return monitor.alert_command(SimpleNamespace(command=command, **options), "test-key", URL, self.path)
+
+    def start(self):
+        return self.command("test-email", monitor_id=42, repeat=False)
+
+    def test_cleaned_outage_waits_for_the_owners_confirmation(self):
+        result = self.start()
+        self.assertEqual(result["phase"], "awaiting_receipt")
+        self.assertTrue(result["test_name"].startswith("Make Safe email test "))
+        self.assertGreaterEqual(self.time, monitor.FAILURE_WINDOW)
+        self.assertEqual(self.monitors, {42: LIVE_MONITOR})
+        self.assertEqual(self.start(), result)
+        writes = [call.args[1:3] for call in self.request.call_args_list if call.args[1] != "GET"]
+        self.assertEqual(writes, [
+            ("POST", monitor.MONITORS_PATH), ("PUT", monitor.monitor_path(43)),
+            ("PUT", monitor.monitor_path(43)), ("DELETE", monitor.monitor_path(43)),
+        ])
+        self.assertEqual(self.command("confirm-email", result="received")["phase"], "confirmed")
+
+    def test_missing_email_keeps_working_site_check_and_marks_delivery_unconfirmed(self):
+        self.start()
+        self.assertEqual(self.command("confirm-email", result="missing")["phase"], "unconfirmed")
+        self.assertEqual(self.monitors, {42: LIVE_MONITOR})
+
+    def test_no_verified_outage_means_no_receipt_can_be_recorded(self):
+        self.keep_up = True
+        with self.assertRaisesRegex(monitor.SetupError, "before the deadline"):
+            self.start()
+        self.assertEqual(monitor.alert_state(self.path)["phase"], "unconfirmed")
+        self.assertEqual(self.monitors, {42: LIVE_MONITOR})
+        with self.assertRaisesRegex(monitor.SetupError, "no completed outage test"):
+            self.command("confirm-email", result="received")
+
+    def test_failed_cleanup_can_resume_without_another_test(self):
+        self.fail_delete = True
+        with self.assertRaisesRegex(monitor.SetupError, "Temporary provider failure"):
+            self.start()
+        self.assertEqual(monitor.alert_state(self.path)["phase"], "running")
+        self.assertFalse(self.monitors[43]["is_active"])
+
+        self.fail_delete = False
+        self.assertEqual(self.command("cleanup-email-test")["phase"], "unconfirmed")
+        self.assertEqual(self.monitors, {42: LIVE_MONITOR})
+        self.assertEqual(sum(call.args[1] == "POST" for call in self.request.call_args_list), 1)
+
+    def test_cleanup_uses_the_created_monitor_identity_if_provider_strips_the_query(self):
+        self.drop_probe_query = True
+        with self.assertRaisesRegex(monitor.SetupError, "separate test monitor"):
+            self.start()
+        self.assertEqual(monitor.alert_state(self.path)["phase"], "unconfirmed")
+        self.assertEqual(self.monitors, {42: LIVE_MONITOR})
