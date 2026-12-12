@@ -330,19 +330,27 @@ def alert_command(args, key, url, state_path):
         return alert_result(state, url)
 
 
+def inspect_http(key, url, monitor_id, state_path):
+    info = monitor_info(get_site_monitor(key, monitor_id, url), created=False)
+    test = alert_state(state_path)
+    info["receipt"] = test["phase"] if test and test["monitor_id"] == monitor_id else "not_tested"
+    return info
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=STATE_DIR)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("status", "remember", "enable-http", "test-email", "confirm-email", "cleanup-email-test"):
+    for command in ("status", "remember", "inspect-http", "enable-http", "test-email", "confirm-email", "cleanup-email-test"):
         options = commands.add_parser(command)
         options.add_argument("--url", required=True)
         if command in ("enable-http", "test-email"):
             options.add_argument("--free-plan-verified", required=True, action="store_true")
         if command == "enable-http":
             options.add_argument("--enable-existing-email", action="store_true")
-        if command == "test-email":
+        if command in ("test-email", "inspect-http"):
             options.add_argument("--monitor-id", type=int, required=True)
+        if command == "test-email":
             options.add_argument("--repeat", action="store_true")
         if command == "confirm-email":
             options.add_argument("--result", choices=("received", "missing"), required=True)
@@ -362,7 +370,9 @@ def main():
             key = os.environ.get("ENTERNO_API_KEY", "").strip()
             if not key:
                 raise SetupError("Enterno credentials are missing from the process environment.")
-            if args.command == "enable-http":
+            if args.command == "inspect-http":
+                result = inspect_http(key, url, args.monitor_id, state_path)
+            elif args.command == "enable-http":
                 result = http_monitor(url, key, enable_existing_email=args.enable_existing_email)
             else:
                 if args.command == "test-email":

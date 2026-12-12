@@ -396,7 +396,8 @@ def status(owner=None):
     return {
         "installed": True, "channel": config["channel"], "label": config["label"],
         "active": enabled and unit_active(timer),
-        "recent_check": time.time() - state.get("last_success", 0) < 2 * WINDOW + 60,
+        "last_success": state.get("last_success", 0),
+        "recent_check": 0 <= time.time() - state.get("last_success", 0) < 2 * WINDOW + 60,
         "scan_error": state.get("scan_error", False),
         "ssh_observed": state.get("ssh_observed", False),
         "owner_matches": config["to"] == owner if owner is not None else None,
@@ -405,6 +406,7 @@ def status(owner=None):
         "test_id": state.get("test_id") if same_delivery else None,
         "firewall": state.get("baseline", {}).get("firewall"),
         "heartbeat_configured": "heartbeat" in config,
+        "heartbeat_error": "heartbeat" in config and state.get("heartbeat_error", False),
     }
 
 
@@ -515,8 +517,16 @@ def execute(args):
             save(state)
         run_check(state, config, int(time.time()))
         if args.command == "check":
-            if "heartbeat" in config and not state["scan_error"] and "pending" not in state:
-                heartbeat(config["heartbeat"])
+            if ("heartbeat" in config and not state["scan_error"] and "pending" not in state
+                    and not state.get("waiting") and state.get("receipt") == "confirmed"):
+                try:
+                    heartbeat(config["heartbeat"])
+                except (OSError, HTTPException, MonitorError):
+                    state["heartbeat_error"] = True
+                    save(state)
+                    raise
+                if state.pop("heartbeat_error", False):
+                    save(state)
             return None
         return status()
 

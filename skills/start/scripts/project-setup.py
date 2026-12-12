@@ -11,6 +11,8 @@ import sqlite3
 import sys
 from uuid import uuid4
 
+import protection
+
 
 DATABASE = Path.home() / ".make-safe" / "guide" / "routes.sqlite3"
 PROJECT_HELPER = Path(__file__).resolve().parents[2] / "dependency-monitor/scripts/dependency-monitor.py"
@@ -93,7 +95,7 @@ def change_step(route, args):
         note = " ".join(args.note.split())
         if not 1 <= len(note) <= 320:
             raise ValueError("Record one short outcome or reason, up to 320 characters.")
-        step.update(status=args.result, note=note)
+        step.update(status=args.result, note=note, finished_at=protection.now().isoformat())
         if args.step == "server" and args.result == "skipped" and "alerts" in steps:
             steps["alerts"] = {"status": "skipped", "note": "Пропущено вместе с проверкой сервера."}
         if args.step == "release" and args.result == "skipped" and "site" in steps:
@@ -110,7 +112,16 @@ def read_status(database, project_id):
         return route_status(load_route(connection, project_id))
 
 
+def read_protection(database, project_id):
+    if not database.exists():
+        return {}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        return protection.load(connection, project_id)
+
+
 def write_status(database, project_id, args):
+    if args.command == "observe":
+        observation = protection.observation(args)
     database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.close(os.open(database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -120,10 +131,28 @@ def write_status(database, project_id, args):
         connection.execute("CREATE TABLE IF NOT EXISTS routes (project TEXT PRIMARY KEY, route TEXT NOT NULL)")
         connection.execute("BEGIN IMMEDIATE")
         route = load_route(connection, project_id)
+        if args.command in ("record-audit", "observe") or getattr(args, "snapshot", None) is not None:
+            data = protection.load(connection, project_id)
+            if args.command == "observe":
+                data[args.check] = observation
+                protection.save(connection, project_id, data)
+                return observation
+            if args.command == "finish" and (args.step != "application" or args.result != "done"):
+                raise ValueError("Only a completed application review can advance the baseline.")
+            if args.command == "record-audit" and route and route_status(route)["phase"] == "active":
+                raise ValueError("Finish the active project step before recording a separate audit.")
+            result = protection.record_review(args.project, data, args.snapshot)
+            protection.save(connection, project_id, data)
+            if args.command == "record-audit":
+                return result
         if args.command == "begin":
             route = begin_route(route, args)
         else:
             route = change_step(route, args)
+            if args.command == "finish" and args.step == "server" and args.result == "done":
+                data = protection.load(connection, project_id)
+                data["server"] = {"state": "reviewed", "checked_at": route["steps"]["server"]["finished_at"]}
+                protection.save(connection, project_id, data)
         route["revision"] = uuid4().hex
         connection.execute(
             "INSERT OR REPLACE INTO routes (project, route) VALUES (?, ?)",
@@ -136,8 +165,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, default=Path.cwd())
     parser.add_argument("--database", type=Path, default=DATABASE)
+    parser.add_argument("--data-dir", type=Path, help="Override the dependency monitor data directory.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
+    commands.add_parser("dashboard")
+    commands.add_parser("changes")
+    commands.add_parser("record-audit").add_argument("--snapshot", required=True)
+    observe = commands.add_parser("observe")
+    observe.add_argument("--check", choices=protection.OBSERVATIONS, required=True)
+    evidence = observe.add_mutually_exclusive_group(required=True)
+    evidence.add_argument("--status-stdin", action="store_true")
+    evidence.add_argument("--state", choices=("failed", "paused", "unknown", "waiting", "reviewed"))
+    evidence.add_argument("--last-success")
+    observe.add_argument("--max-age-minutes", type=int)
     begin = commands.add_parser("begin")
     begin.add_argument("--publication", choices=PUBLICATION_STEPS, required=True)
     begin.add_argument("--steps", choices=CHECKS, nargs="+", default=[])
@@ -151,16 +191,26 @@ def main():
         else:
             step.add_argument("--result", choices=(*FINISHED, *RESUMABLE), required=True)
             step.add_argument("--note", required=True)
+            step.add_argument("--snapshot")
 
     args = parser.parse_args()
     try:
-        project = run_path(str(PROJECT_HELPER))["project_info"](args.project)
+        helper = run_path(str(PROJECT_HELPER))
+        project = helper["project_info"](args.project)
+        args.project = Path(project["root"])
         database = args.database.resolve()
         if args.command == "status":
             state = read_status(database, project["id"])
+        elif args.command in ("dashboard", "changes"):
+            data = read_protection(database, project["id"])
+            if args.command == "changes":
+                state = protection.compare(args.project, data.get("review"), details=True)[0]
+            else:
+                libraries = protection.library_status(helper, args.project, args.data_dir or helper["DEFAULT_DATA_DIR"])
+                state = protection.dashboard(args.project, read_status(database, project["id"]), data, libraries)
         else:
             state = write_status(database, project["id"], args)
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error) as error:
         print(f"Could not access the Make Safe project route. {error}", file=sys.stderr)
         return 1
     print(json.dumps(state))

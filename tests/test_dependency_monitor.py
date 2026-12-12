@@ -3,13 +3,15 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 MONITOR = (
@@ -155,6 +157,87 @@ class ScheduledProjectsTest(unittest.TestCase):
             status = monitor.run_projects(self.data, None, None)
         events = [json.loads(line) for line in stdout.getvalue().splitlines()]
         return status, events, stderr.getvalue()
+
+    def test_project_health_uses_registration_report_and_schedule_not_other_projects(self):
+        project = self.project_cli("register", self.project_a)["project"]
+        second = self.project_cli("register", self.project_b)["project"]
+        path = self.data / "projects" / project["id"] / "project.json"
+        old = time.time() - 49 * 3600
+        os.utime(path, (old, old))
+        self.assertEqual(monitor.project_health(self.data, project)["state"], "overdue")
+        self.assertEqual(monitor.project_health(self.data, second)["state"], "waiting")
+        with patch.object(monitor, "run_scan", return_value=scan_result({})):
+            self.assertEqual(monitor.run_projects(self.data, Path("fake"), None), 0)
+        self.assertEqual(monitor.project_health(self.data, project)["state"], "recent")
+        report_path = path.with_name("report.json")
+        report = json.loads(report_path.read_text())
+        report["scanned_at"] = "2001-01-01T10:00:00+00:00"
+        monitor.write_json(report_path, report)
+        self.assertEqual(monitor.project_health(self.data, project)["state"], "overdue")
+        monitor.write_json(path, {**json.loads(path.read_text()), "mode": "desktop"})
+        desktop = Mock()
+        desktop.status.return_value = {"active": False}
+        self.assertEqual(monitor.project_health(self.data, project, desktop)["state"], "stopped")
+        self.assertEqual(monitor.project_health(self.data, second, desktop)["state"], "recent")
+        self.project_cli("pause", self.project_a)
+        self.assertEqual(monitor.project_health(self.data, project, desktop)["state"], "paused")
+
+    def test_notify_once_per_outage_and_keep_new_findings_until_delivered(self):
+        project = self.project_cli("register", self.project_a)["project"]
+        notify = Mock()
+        delivery = Mock(side_effect=[ValueError("offline"), ValueError("offline"), None])
+
+        def run():
+            return monitor.run_projects(self.data, Path("scanner"), delivery, health_notifier=notify)
+
+        with redirect_stderr(io.StringIO()), patch.object(monitor, "run_scan", return_value=scan_result({"x": 9})):
+            self.assertEqual(run(), 1)
+            self.assertEqual(run(), 1)
+            notify.assert_called_once_with(project)
+            failed = monitor.project_health(self.data, project)
+            self.assertEqual(failed["state"], "failed")
+            self.assertEqual(failed["findings"], 1)
+            self.assertEqual(run(), 0)
+            self.assertEqual(monitor.project_health(self.data, project)["state"], "recent")
+            with patch.object(monitor, "run_scan", side_effect=ValueError("offline")):
+                self.assertEqual(run(), 1)
+            self.assertEqual(notify.call_count, 2)
+
+    def test_heartbeat_private_separate_and_only_on_success(self):
+        project = self.project_cli("register", self.project_a)["project"]
+        self.project_cli("register", self.project_b)
+        token = "private-test-signal"
+        url = f"https://enterno.io/api/heartbeat/{token}"
+
+        def watch(folder, endpoint):
+            process = subprocess.run(
+                [sys.executable, "-B", str(MONITOR), "projects", "--data-dir", str(self.data),
+                 "watch", "--project", str(folder), "--free-plan-verified"],
+                input=endpoint, check=False, capture_output=True, text=True)
+            self.assertNotIn(token, process.stdout + process.stderr)
+            return process.returncode
+
+        self.assertNotEqual(watch(self.project_a, url.replace("enterno.io", "example.com")), 0)
+        self.assertEqual(watch(self.project_a, url), 0)
+        self.assertEqual(watch(self.project_a, url), 0)
+        self.assertNotEqual(watch(self.project_b, url), 0)
+        self.assertNotIn(token, json.dumps(monitor.project_health(self.data, project)))
+        with patch.object(monitor, "HTTPSConnection") as https, redirect_stderr(io.StringIO()) as errors:
+            with patch.object(monitor, "run_scan", side_effect=ValueError("error")):
+                self.assertEqual(monitor.run_projects(self.data, Path("fake"), None), 1)
+                https.assert_not_called()
+            with patch.object(monitor, "run_scan", return_value=scan_result({})):
+                https.return_value.getresponse.return_value.status = 302
+                self.assertEqual(monitor.run_projects(self.data, Path("fake"), None), 1)
+                self.assertEqual(monitor.project_health(self.data, project)["state"], "failed")
+                https.return_value.getresponse.return_value.status = 204
+                self.assertEqual(monitor.run_projects(self.data, Path("fake"), None), 0)
+                self.assertEqual(https.call_count, 2)
+                https.return_value.request.assert_called_with("GET", f"/api/heartbeat/{token}")
+                self.project_cli("unwatch", self.project_a)
+                self.assertEqual(monitor.run_projects(self.data, Path("fake"), None), 0)
+                self.assertEqual(https.call_count, 2)
+            self.assertNotIn(token, errors.getvalue())
 
     def test_two_plugin_copies_share_a_registry_and_projects_get_separate_alerts(self):
         second_install = self.base / "second-plugin.py"

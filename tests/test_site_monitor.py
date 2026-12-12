@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -17,7 +18,46 @@ URL = "https://site.example.com/"
 LIVE_MONITOR = {"id": 42, "url": URL, "check_type": "http", "is_active": True, "notify_email": True, "last_status": "up"}
 
 
+class BackupSignalTest(unittest.TestCase):
+    def test_requires_completed_backup_verified_storage_and_fixed_destination(self):
+        spec = importlib.util.spec_from_file_location("backup_signal", SCRIPT.with_name("backup-signal.py"))
+        backup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backup)
+        token = "https://enterno.io/api/heartbeat/private_backup_1"
+        with patch.object(backup, "HTTPSConnection") as https:
+            secret = io.StringIO(token)
+            self.assertFalse(backup.send_after_backup(1, True, secret))
+            self.assertFalse(backup.send_after_backup(0, False, secret))
+            self.assertEqual(secret.tell(), 0)
+            with self.assertRaises(ValueError):
+                backup.send_after_backup(0, True, io.StringIO(token.replace("enterno.io", "example.net")))
+            https.assert_not_called()
+            https.return_value.getresponse.return_value.status = 204
+            self.assertTrue(backup.send_after_backup(0, True, secret))
+            https.assert_called_once_with("enterno.io", timeout=10)
+            https.return_value.request.assert_called_once_with("GET", "/api/heartbeat/private_backup_1")
+            https.return_value.getresponse.return_value.status = 301
+            self.assertFalse(backup.send_after_backup(0, True, io.StringIO(token)))
+            self.assertEqual(https.return_value.close.call_count, 2)
+
+
 class SiteMonitorTest(unittest.TestCase):
+    def test_inspection_is_read_only_and_requires_the_same_site_and_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            monitor, "enterno_request", return_value={"data": LIVE_MONITOR}
+        ) as api:
+            state = Path(temporary) / "receipt.json"
+            self.assertEqual(monitor.inspect_http("key", URL, 42, state)["receipt"], "not_tested")
+            self.assertFalse(state.exists())
+            for number, receipt in ((24, "not_tested"), (42, "confirmed")):
+                state.write_text(json.dumps({"phase": "confirmed", "monitor_id": number, "test_id": "a" * 32}))
+                info = monitor.inspect_http("key", URL, 42, state)
+                self.assertEqual(info["receipt"], receipt)
+                self.assertEqual(info["status"], "up")
+            with self.assertRaises(monitor.SetupError):
+                monitor.inspect_http("key", "https://other.example.com/", 42, state)
+            self.assertEqual({call.args[1] for call in api.call_args_list}, {"GET"})
+
     def test_offer_choice_is_remembered_for_one_site(self):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary) / "state"

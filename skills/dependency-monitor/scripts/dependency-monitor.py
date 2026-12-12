@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import hashlib
+from http.client import HTTPException, HTTPSConnection
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from urllib.request import Request, urlopen
 
 SCANNER_VERSION = "2.7.1"
 PROJECT_SCHEMA = 2
+MAX_DELAY = 48 * 3600
 DEFAULT_DATA_DIR = Path.home() / ".make-safe" / "dependency-monitor"
 SCAN_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, subprocess.TimeoutExpired)
 # Digests published with https://github.com/google/osv-scanner/releases/tag/v2.7.1
@@ -263,7 +265,86 @@ def deliver_findings(report, report_path, notifier):
             raise ValueError(f"Notification delivery failed with exit code {result.returncode}.")
 
 
-def run_projects(data_dir, scanner, notifier, *, record_run=False):
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def age(value):
+    timestamp = datetime.fromisoformat(value)
+    if timestamp.tzinfo is None:
+        raise ValueError("Missing timezone in monitor timestamp.")
+    return (datetime.now(timezone.utc) - timestamp).total_seconds()
+
+
+def project_health(data_dir, project, desktop=None, schedule=None):
+    directory = data_dir / "projects" / project["id"]
+    path = directory / "project.json"
+    config = read_project_file(path, project, "enabled", bool)
+    if not config:
+        return {"state": "not_configured"}
+    if not config["enabled"]:
+        return {"state": "paused"}
+    report = read_project_file(directory / "report.json", project, "findings", list)
+    health = read_project_file(directory / "health.json", project, "ok", bool)
+    last = report["scanned_at"] if report else None
+    info = {"last_scan": last, "findings": len(report["findings"]) if report else None,
+            "last_attempt": health["attempt"] if health else None,
+            "heartbeat_configured": (directory / "heartbeat.json").is_file()}
+    if health and not health["ok"]:
+        info["state"] = "failed"
+    elif last:
+        delay = age(last)
+        info["state"] = "overdue" if delay > MAX_DELAY else "recent"
+        if delay < -300:
+            info["state"] = "unknown"
+    else:
+        info["state"] = "overdue" if datetime.now().timestamp() - path.stat().st_mtime > MAX_DELAY else "waiting"
+    if config.get("mode") == "desktop" or ("mode" not in config and (data_dir / "desktop").exists()):
+        info["schedule"] = "unknown"
+        if desktop is not None:
+            active = (schedule or desktop.status())["active"] and desktop.runner.is_file() and desktop.scanner.is_file()
+            info["schedule"] = "active" if active else "stopped"
+            if not active:
+                info["state"] = "stopped"
+            elif "mode" not in config:
+                info["runner_update"] = desktop.runner.read_bytes() != Path(__file__).read_bytes()
+    return info
+
+
+def heartbeat_token(value):
+    match = re.fullmatch(r"https://enterno\.io/api/heartbeat/([A-Za-z0-9_-]+)", value)
+    if not match:
+        raise ValueError("Invalid Enterno heartbeat URL.")
+    return match.group(1)
+
+
+def send_heartbeat(path, project):
+    config = read_project_file(path, project, "url", str)
+    if not config:
+        return
+    token = heartbeat_token(config["url"])
+    connection = HTTPSConnection("enterno.io", timeout=10)
+    try:
+        connection.request("GET", "/api/heartbeat/" + token)
+        if not 200 <= connection.getresponse().status < 300:
+            raise ValueError("Heartbeat rejected.")
+    except (HTTPException, OSError):
+        raise ValueError("Could not send the dependency check heartbeat.") from None
+    finally:
+        connection.close()
+
+
+def record_health(path, project, ok, notify):
+    previous = read_project_file(path, project, "ok", bool) or {}
+    warned = not ok and previous.get("warned", False)
+    state = {"schema": PROJECT_SCHEMA, "project": project, "ok": ok, "attempt": utc_now(), "warned": warned}
+    write_json(path, state)
+    if not ok and not warned and notify:
+        notify(project)
+        write_json(path, {**state, "warned": True})
+
+
+def run_projects(data_dir, scanner, notifier, *, record_run=False, health_notifier=None):
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with runner_lock(data_dir / "run.lock") as acquired:
         if not acquired:
@@ -271,32 +352,47 @@ def run_projects(data_dir, scanner, notifier, *, record_run=False):
             return 0
 
         errors = []
+        download_failed = False
         with TemporaryDirectory(prefix="make-safe-scan-") as directory:
             for config_path in sorted((data_dir / "projects").glob("*/project.json")):
                 label = config_path.parent.name
+                owner = None
+                ok = False
                 try:
                     config = json.loads(config_path.read_text(encoding="utf-8"))
                     if config["enabled"] is False:
                         continue
+                    if config["schema"] != PROJECT_SCHEMA or config["project"]["id"] != label:
+                        raise ValueError("Invalid project registration.")
+                    owner = config["project"]
                     label = config["project"]["root"]
                     project = project_info(Path(label))
-                    if config["schema"] != PROJECT_SCHEMA or project["id"] != config_path.parent.name:
+                    if project["id"] != config_path.parent.name:
                         raise ValueError("Project registration no longer matches its directory.")
-                    if config["enabled"] is not True or project["id"] != config["project"]["id"]:
+                    if config["enabled"] is not True:
                         raise ValueError("Invalid project registration.")
                     if scanner is None:
+                        if download_failed:
+                            raise ValueError("Scanner unavailable.")
                         try:
                             scanner = download_scanner(Path(directory))
                         except (OSError, ValueError) as error:
-                            errors.append(f"Could not prepare the dependency scanner: {error}")
-                            break
+                            download_failed = True
+                            raise ValueError(f"Could not prepare the dependency scanner: {error}") from None
                     report_path = config_path.with_name("report.json")
                     scan_project(
                         project, report_path, config_path.with_name("state.json"), scanner=scanner,
                         on_findings=lambda report: deliver_findings(report, report_path, notifier),
                     )
+                    send_heartbeat(config_path.with_name("heartbeat.json"), project)
+                    ok = True
                 except SCAN_ERRORS as error:
                     errors.append(f"Dependency monitor failed for {label}: {error}")
+                if owner:
+                    try:
+                        record_health(config_path.with_name("health.json"), owner, ok, health_notifier)
+                    except SCAN_ERRORS as error:
+                        errors.append(f"Could not record monitor health for {label}: {error}")
         for error in errors:
             print(error, file=sys.stderr)
         if record_run:
@@ -325,9 +421,9 @@ def enable_desktop(data_dir, project, config_path):
             label = project_label(project)
             desktop.notify(f"Проверка доставки уведомлений для {label}.", prepare=True)
         schedule = desktop.install()
-        if not config or not config["enabled"]:
+        if not config or not config["enabled"] or config.get("mode") != "desktop":
             config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_json(config_path, {"schema": PROJECT_SCHEMA, "project": project, "enabled": True})
+            write_json(config_path, {"schema": PROJECT_SCHEMA, "project": project, "enabled": True, "mode": "desktop"})
         return schedule
 
 
@@ -335,11 +431,13 @@ def project_command(argv):
     parser = argparse.ArgumentParser(prog="dependency-monitor.py projects")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="Shared per-user monitor data.")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("register", "status", "pause", "enable", "test-notification"):
+    for command in ("register", "status", "pause", "enable", "test-notification", "watch", "unwatch"):
         arguments = commands.add_parser(command)
         arguments.add_argument("--project", type=Path, default=Path.cwd())
         if command == "status":
             arguments.add_argument("--desktop", action="store_true", help="Check the native scheduled task too.")
+        if command == "watch":
+            arguments.add_argument("--free-plan-verified", required=True, action="store_true")
     run = commands.add_parser("run")
     run.add_argument("--scanner", type=Path, help="Use an existing OSV-Scanner executable.")
     delivery = run.add_mutually_exclusive_group()
@@ -350,15 +448,20 @@ def project_command(argv):
     if args.command == "run":
         notifier = args.notify.resolve() if args.notify else None
         scanner = args.scanner.resolve() if args.scanner else None
+        health_notifier = None
         if args.desktop:
-            from desktop import DesktopMonitor, desktop_supported
+            from desktop import DesktopMonitor, desktop_supported, project_label
             if not desktop_supported():
                 raise ValueError("Desktop notifications require macOS or Windows.")
             desktop = DesktopMonitor(data_dir)
             notifier = desktop.notify_findings
             scanner = scanner or desktop.scanner
+
+            def health_notifier(project):
+                desktop.notify(f"{project_label(project)}. Сбой проверки библиотек или оповещений. "
+                               "Откройте Make Safe → «Управление защитой».")
         return run_projects(
-            data_dir, scanner, notifier, record_run=args.desktop,
+            data_dir, scanner, notifier, record_run=args.desktop, health_notifier=health_notifier,
         )
 
     project = project_info(args.project, git_root=True)
@@ -377,16 +480,34 @@ def project_command(argv):
     report = read_project_file(report_path, project, "findings", list)
     enabled = config["enabled"] if config else False
     schedule = None
-    if args.command == "enable":
+    heartbeat = project_dir / "heartbeat.json"
+    if args.command == "watch":
+        if not enabled:
+            raise ValueError("Enable dependency checks first.")
+        url = sys.stdin.readline(512).strip()
+        heartbeat_token(url)
+        with runner_lock(data_dir / "setup.lock") as acquired:
+            if not acquired:
+                raise ValueError("Another Make Safe installation is in progress.")
+            for existing in (data_dir / "projects").glob("*/heartbeat.json"):
+                saved = json.loads(existing.read_text(encoding="utf-8"))
+                if existing != heartbeat and saved["url"] == url:
+                    raise ValueError("Use a separate heartbeat per project.")
+                if existing == heartbeat and saved["url"] != url:
+                    raise ValueError("Disconnect the previous heartbeat first.")
+            write_json(heartbeat, {"schema": PROJECT_SCHEMA, "project": project, "url": url})
+    elif args.command == "unwatch":
+        heartbeat.unlink(missing_ok=True)
+    elif args.command == "enable":
         schedule = enable_desktop(data_dir, project, config_path)
         enabled = True
     elif args.command == "register" and not enabled:
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         project_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_json(config_path, {"schema": PROJECT_SCHEMA, "project": project, "enabled": True})
+        write_json(config_path, {"schema": PROJECT_SCHEMA, "project": project, "enabled": True, "mode": "external"})
         enabled = True
     elif args.command == "pause" and enabled:
-        write_json(config_path, {"schema": PROJECT_SCHEMA, "project": project, "enabled": False})
+        write_json(config_path, {**config, "enabled": False})
         enabled = False
     info = {
         "project": project,
@@ -396,7 +517,11 @@ def project_command(argv):
     }
     if args.command == "status" and args.desktop:
         from desktop import DesktopMonitor
-        schedule = DesktopMonitor(data_dir).status()
+        desktop = DesktopMonitor(data_dir)
+        schedule = desktop.status()
+        info["health"] = project_health(data_dir, project, desktop, schedule)
+    elif args.command in ("watch", "unwatch"):
+        info["heartbeat_configured"] = heartbeat.is_file()
     if schedule is not None:
         info["schedule"] = schedule
         status_path = data_dir / "last-run.json"

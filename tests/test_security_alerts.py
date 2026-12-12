@@ -204,6 +204,23 @@ class SecurityAlertsTest(unittest.TestCase):
             alerts.execute(SimpleNamespace(command="check"))
             heartbeat.assert_called_once_with(config["heartbeat"])
 
+    def test_heartbeat_waits_for_receipt_and_reports_error_and_recovery(self):
+        config = dict(CONFIG, heartbeat="https://enterno.io/api/heartbeat/probe")
+        alerts.save({"baseline": {}, "receipt": "awaiting_receipt", "delivery_id": alerts.delivery_id(config)})
+        alerts.atomic_write(self.root / "config.json", json.dumps(config))
+        with patch.object(alerts, "collect", return_value=set()), \
+                patch.object(alerts, "heartbeat", side_effect=[OSError(), None]) as heartbeat, \
+                patch.object(alerts.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            alerts.execute(SimpleNamespace(command="check"))
+            heartbeat.assert_not_called()
+            alerts.save({**alerts.read("state.json"), "receipt": "confirmed"})
+            with self.assertRaises(OSError):
+                alerts.execute(SimpleNamespace(command="check"))
+            self.assertTrue(alerts.status()["heartbeat_error"])
+            alerts.execute(SimpleNamespace(command="check"))
+            self.assertFalse(alerts.status()["heartbeat_error"])
+            self.assertEqual(heartbeat.call_count, 2)
+
     def test_failed_install_allows_approved_channel_correction_for_the_same_owner(self):
         def systemctl(program, action, *options, **kwargs):
             if action == "start":
