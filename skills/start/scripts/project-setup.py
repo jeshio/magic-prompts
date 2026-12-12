@@ -14,7 +14,7 @@ from uuid import uuid4
 
 DATABASE = Path.home() / ".make-safe" / "guide" / "routes.sqlite3"
 PROJECT_HELPER = Path(__file__).resolve().parents[2] / "dependency-monitor/scripts/dependency-monitor.py"
-CHECKS = ("incident", "application", "server", "libraries")
+CHECKS = ("incident", "application", "server", "alerts", "libraries")
 ORDER = (*CHECKS, "release", "site")
 PUBLICATION_STEPS = {"none": (), "planned": ("release", "site"), "live": ("site",)}
 FINISHED = ("done", "skipped")
@@ -31,6 +31,8 @@ def can_enter(name, steps):
         return False
     if name == "release":
         return all(steps[previous]["status"] in FINISHED for previous in ("application", "server") if previous in steps)
+    if name == "alerts" and "server" in steps:
+        return steps["server"]["status"] == "done"
     if name == "site" and "release" in steps:
         return steps["release"]["status"] == "done"
     return True
@@ -60,7 +62,9 @@ def begin_route(previous, args):
         raise ValueError("The project route already exists or changed. Read status before replacing it.")
     if len(args.steps) != len(set(args.steps)):
         raise ValueError("Each step can appear only once in a project route.")
-    included = (*args.steps, *PUBLICATION_STEPS[args.publication])
+    included = set(args.steps).union(PUBLICATION_STEPS[args.publication])
+    if "server" in included:
+        included.add("alerts")
     if not included:
         raise ValueError("The project route needs at least one step.")
     steps = {name: {"status": "pending"} for name in ORDER if name in included}
@@ -90,6 +94,8 @@ def change_step(route, args):
         if not 1 <= len(note) <= 320:
             raise ValueError("Record one short outcome or reason, up to 320 characters.")
         step.update(status=args.result, note=note)
+        if args.step == "server" and args.result == "skipped" and "alerts" in steps:
+            steps["alerts"] = {"status": "skipped", "note": "Пропущено вместе с проверкой сервера."}
         if args.step == "release" and args.result == "skipped" and "site" in steps:
             steps["site"] = {"status": "skipped", "note": "Публикация исключена из маршрута."}
     return route

@@ -49,7 +49,7 @@ class ProjectSetupTest(unittest.TestCase):
 
     def test_waiting_release_keeps_site_pending_and_resumes_without_repeating_checks(self):
         state = self.route("begin", "--publication", "planned", "--steps", "server", "application", "libraries")
-        for step in ("application", "server", "libraries"):
+        for step in ("application", "server", "alerts", "libraries"):
             self.assertEqual(state["next"], step)
             state = self.finish(self.enter(state, step), step)
         self.assertEqual(state["phase"], "paused")
@@ -66,10 +66,29 @@ class ProjectSetupTest(unittest.TestCase):
         state = self.route("begin", "--publication", "planned", "--steps", "application", "server")
         later = self.finish(self.enter(state, "application"), "application", "later")
         self.assertEqual(later["next"], "server")
-        paused = self.finish(self.enter(later, "server"), "server")
+        after_server = self.finish(self.enter(later, "server"), "server")
+        paused = self.finish(self.enter(after_server, "alerts"), "alerts", "skipped")
         self.assertEqual(paused["phase"], "paused")
         self.assertEqual(paused["resumable"], ["application"])
         self.assertEqual(paused["steps"]["release"]["status"], "waiting")
+
+    def test_server_alerts_wait_for_access_then_resume_independently_of_the_site(self):
+        state = self.route("begin", "--publication", "live", "--steps", "server")
+        waiting = self.finish(self.enter(state, "server"), "server", "waiting", "Need access")
+        self.assertEqual(waiting["next"], "site")
+        site = self.finish(self.enter(waiting, "site"), "site")
+        checked = self.finish(self.enter(site, "server", "--resume"), "server")
+        self.assertEqual(checked["next"], "alerts")
+        pending = self.finish(self.enter(checked, "alerts"), "alerts", "waiting", "Waiting for receipt")
+        self.assertEqual(pending["resumable"], ["alerts"])
+        final = self.finish(self.enter(self.route("status"), "alerts", "--resume"), "alerts")
+        self.assertEqual(final["phase"], "completed")
+
+    def test_skipping_server_skips_its_alerts(self):
+        state = self.route("begin", "--publication", "none", "--steps", "server")
+        final = self.finish(self.enter(state, "server"), "server", "skipped")
+        self.assertEqual(final["steps"]["alerts"]["status"], "skipped")
+        self.assertEqual(final["phase"], "completed")
 
     def test_skipping_an_inapplicable_release_also_closes_its_site_step(self):
         state = self.route("begin", "--publication", "planned")
